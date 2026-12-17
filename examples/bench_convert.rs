@@ -41,9 +41,9 @@ fn peak_rss_kib() -> Option<u64> {
 
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
-    let path = args
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("usage: bench_convert <file.xlsx> [--write out.csv] [--stream]"))?;
+    let path = args.next().ok_or_else(|| {
+        anyhow::anyhow!("usage: bench_convert <file.xlsx> [--write out.csv] [--stream]")
+    })?;
     let mut out_path = None;
     let mut mode = libxcsv::SharedStringsMode::InMemory;
     while let Some(arg) = args.next() {

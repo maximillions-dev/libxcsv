@@ -35,6 +35,7 @@ use quick_xml::reader::Reader;
 use tracing::{debug, instrument};
 
 use crate::error::{Error, Result};
+use crate::xml::decode_text;
 
 /// Resolves shared-string indexes to their text.
 ///
@@ -85,7 +86,9 @@ impl InMemorySharedStrings {
 
     /// An empty table (workbooks without `xl/sharedStrings.xml`).
     pub fn empty() -> Self {
-        Self { strings: Vec::new() }
+        Self {
+            strings: Vec::new(),
+        }
     }
 
     /// Number of strings in the table.
@@ -365,7 +368,11 @@ impl<S: Read + Seek> SharedStringResolver for StreamingSharedStrings<S> {
         let Some(end) = self.ends.get(i) else {
             return Ok(Cow::Borrowed(""));
         };
-        let start = if i == 0 { 0 } else { self.ends.get(i - 1).unwrap_or(0) };
+        let start = if i == 0 {
+            0
+        } else {
+            self.ends.get(i - 1).unwrap_or(0)
+        };
         let len = (end - start) as usize;
         if len == 0 {
             return Ok(Cow::Borrowed(""));
@@ -405,7 +412,12 @@ impl<S: Read + Write + Seek> StreamingSharedStringsBuilder<S> {
 
     /// Flushes the store and returns the finished resolver.
     pub fn finish(self) -> Result<StreamingSharedStrings<S>> {
-        let Self { writer, mut ends, base, .. } = self;
+        let Self {
+            writer,
+            mut ends,
+            base,
+            ..
+        } = self;
         let mut store = writer.into_inner().map_err(|e| Error::Io(e.into_error()))?;
         store.flush()?;
         store.seek(SeekFrom::Start(base))?;
@@ -458,7 +470,12 @@ impl SpillFile {
                 COUNTER.fetch_add(1, Ordering::Relaxed)
             );
             let path = dir.join(name);
-            match OpenOptions::new().read(true).write(true).create_new(true).open(&path) {
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
                 Ok(file) => {
                     #[cfg(unix)]
                     {
@@ -466,7 +483,10 @@ impl SpillFile {
                         return Ok(Self { file, path: None });
                     }
                     #[cfg(not(unix))]
-                    return Ok(Self { file, path: Some(path) });
+                    return Ok(Self {
+                        file,
+                        path: Some(path),
+                    });
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
@@ -536,6 +556,7 @@ pub(crate) fn parse_shared_strings<R: BufRead>(
     let mut buf = Vec::new();
     let mut count = 0usize;
     let mut in_si = false;
+    let mut in_phonetic = false;
     let mut current = String::new();
     loop {
         match xml.read_event_into(&mut buf) {
@@ -543,6 +564,8 @@ pub(crate) fn parse_shared_strings<R: BufRead>(
                 if tag_eq_ignore_case(e.name().as_ref(), "si") {
                     in_si = true;
                     current.clear();
+                } else if e.local_name().as_ref() == b"rPh" {
+                    in_phonetic = true;
                 }
             }
             Ok(Event::Empty(e)) => {
@@ -557,17 +580,20 @@ pub(crate) fn parse_shared_strings<R: BufRead>(
                     f(&current)?;
                     count += 1;
                     in_si = false;
+                } else if e.local_name().as_ref() == b"rPh" {
+                    in_phonetic = false;
                 }
             }
             Ok(Event::Text(t)) => {
-                if in_si {
+                if in_si && !in_phonetic {
                     // Due to quick-xml 0.38.3 (i assume 0.37+)
                     // The config is unescaping everything way too early.
                     // So we have reverted to 0.31.0 to have a functioning parser
                     // to show correct characters like angle brackets.
-                    let text = t
-                        .unescape()
-                        .map_err(|e| Error::Xml { part: "sharedStrings", source: e })?;
+                    let text = decode_text(&t).map_err(|e| Error::Xml {
+                        part: "sharedStrings",
+                        source: e,
+                    })?;
                     let new_len = current.len() + text.len();
                     if new_len > max_string_bytes {
                         return Err(Error::LimitExceeded {
@@ -580,7 +606,12 @@ pub(crate) fn parse_shared_strings<R: BufRead>(
                 }
             }
             Ok(Event::Eof) => break,
-            Err(e) => return Err(Error::Xml { part: "sharedStrings", source: e }),
+            Err(e) => {
+                return Err(Error::Xml {
+                    part: "sharedStrings",
+                    source: e,
+                });
+            }
             _ => {}
         }
         buf.clear();
@@ -640,7 +671,9 @@ mod tests {
 
     #[test]
     fn streaming_handles_random_and_repeated_access() {
-        let strings: Vec<String> = (0..2_000).map(|i| format!("value-{i}-{}", "x".repeat(i % 97))).collect();
+        let strings: Vec<String> = (0..2_000)
+            .map(|i| format!("value-{i}-{}", "x".repeat(i % 97)))
+            .collect();
         let mut builder = StreamingSharedStrings::builder(Cursor::new(Vec::new())).unwrap();
         for s in &strings {
             builder.push(s).unwrap();
@@ -669,7 +702,13 @@ mod tests {
     fn oversized_entry_fails_explicitly() {
         let err = StreamingSharedStrings::from_xml(SST.as_bytes(), 8).unwrap_err();
         assert!(
-            matches!(err, Error::LimitExceeded { limit: "shared string size", .. }),
+            matches!(
+                err,
+                Error::LimitExceeded {
+                    limit: "shared string size",
+                    ..
+                }
+            ),
             "got {err:?}"
         );
     }

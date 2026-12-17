@@ -73,9 +73,9 @@ impl ChannelWriter {
         if !self.chunk.is_empty() {
             let chunk = std::mem::take(&mut self.chunk);
             let len = chunk.len();
-            self.tx
-                .blocking_send(chunk)
-                .map_err(|_| std::io::Error::other("upload consumer dropped (failed or cancelled)"))?;
+            self.tx.blocking_send(chunk).map_err(|_| {
+                std::io::Error::other("upload consumer dropped (failed or cancelled)")
+            })?;
             self.sent_bytes += len;
         }
         Ok(self.sent_bytes)
@@ -87,7 +87,8 @@ impl Write for ChannelWriter {
         let mut consumed = 0;
         while consumed < buf.len() {
             let take = (CHUNK_SIZE - self.chunk.len()).min(buf.len() - consumed);
-            self.chunk.extend_from_slice(&buf[consumed..consumed + take]);
+            self.chunk
+                .extend_from_slice(&buf[consumed..consumed + take]);
             consumed += take;
             if self.chunk.len() == CHUNK_SIZE {
                 self.send_chunk()?;
@@ -131,8 +132,7 @@ fn convert_to_uploader(fixture: PathBuf, tx: mpsc::Sender<Vec<u8>>) -> std::io::
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let fail_upload = std::env::args().any(|arg| arg == "--fail-upload");
-    let fixture =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/simple.xlsx");
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/simple.xlsx");
 
     // Capacity 2: tiny on purpose, so backpressure is observable.
     let (tx, rx) = mpsc::channel(2);

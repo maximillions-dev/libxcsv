@@ -1,6 +1,51 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.0] — 2026-12-17
+
+### Fixed
+
+- Formula text is no longer joined to the cell's value (`C2+D2+E21119.43` is
+  now `1119.43`). Formula cells holding `TRUE` came out as `FALSE`.
+- Sheets with an absolute relationship target (`/xl/worksheets/sheet1.xml`, as
+  openpyxl writes) no longer fail with `MissingPart`.
+- Number formats that only contain date letters in colors, quotes or escapes
+  (`0.00;[Red]-0.00`, `0 "days"`) no longer turn numbers into dates.
+- Dates before March 1900, including cells with only a time, are no longer one
+  day early.
+- Literal CRLF in cell text is read as LF, as XML requires.
+- Excel's `_xHHHH_` character escapes are decoded.
+- Phonetic hints and XML indentation are no longer part of the cell text.
+- XML entities in sheet names are unescaped.
+- Blank cells without a reference keep their column.
+
+- Cells with only a formula, or with an empty value, no longer become `FALSE`,
+  `#ERROR:` or an extra field.
+
+### Changed
+
+The CSV output now matches `qsv excel` byte for byte (checked with qsv 21.1.0,
+see `tests/qsv_parity.rs`). This changes existing output:
+
+- Dates are written as `2026-01-22` or `2026-01-22 08:00:00` (milliseconds only
+  when there are any) instead of `2026-01-22T08:00:00.000Z`. Excel dates have no
+  time zone, so the `Z` was wrong.
+- Elapsed time (`[h]:mm`) is written as a duration: `PT129600S`.
+- Dates in the first row, the header, are written as their serial number.
+- Numbers use the shortest text for the same value: `280.03` instead of
+  `280.02999999999997`.
+- Booleans are `true` and `false`, errors are `#N/A` instead of `#ERROR:#N/A`.
+- Blank rows and columns around the data are left out, and all rows have the same
+  number of fields. This reads the start of each sheet twice, or all of it if its
+  `<dimension>` is missing or larger than the data.
+- Sheets without values give an empty file.
+
+Deliberate differences from qsv: whole numbers with more digits than an f64 can
+hold keep all digits, and an unknown error value or shared-string index does not
+fail the sheet.
+
+- `StyleInfo` has a new public field, `is_duration`.
+
+## [0.3.0]
 
 ### Added
 

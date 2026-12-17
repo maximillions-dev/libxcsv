@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use tracing::{debug, info, instrument};
-use tracing_subscriber::{fmt, prelude::*, EnvFilter};
+use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
 // Import from the library
-use libxcsv::{to_lowercase_filename, Options, SharedStringsMode, Workbook};
+use libxcsv::{Options, SharedStringsMode, Workbook, to_lowercase_filename};
 
 #[derive(Parser, Debug)]
 #[command(name = "xcsv", author, version, about = "Convert XLSX sheets to CSV", long_about = None)]
@@ -89,7 +89,11 @@ fn main() -> Result<()> {
     info!(xlsx_path = %cli.xlsx_path.display(), "Starting xcsv");
     let options = match cli.command {
         Command::List => Options::default(),
-        Command::Export { delimiter, low_memory, .. } => Options {
+        Command::Export {
+            delimiter,
+            low_memory,
+            ..
+        } => Options {
             delimiter,
             shared_strings: if low_memory {
                 SharedStringsMode::Streaming
@@ -101,11 +105,7 @@ fn main() -> Result<()> {
     };
     let mut workbook = open_workbook(&cli.xlsx_path, options)?;
 
-    let sheet_names: Vec<String> = workbook
-        .sheets()
-        .iter()
-        .map(|s| s.name.clone())
-        .collect();
+    let sheet_names: Vec<String> = workbook.sheets().iter().map(|s| s.name.clone()).collect();
 
     match cli.command {
         Command::List => {
@@ -114,7 +114,9 @@ fn main() -> Result<()> {
                 println!("{}", name);
             }
         }
-        Command::Export { out_dir, delimiter, .. } => {
+        Command::Export {
+            out_dir, delimiter, ..
+        } => {
             info!(out_dir = %out_dir.display(), delimiter = ?char::from(delimiter), sheet_count = sheet_names.len(), "Exporting sheets");
             std::fs::create_dir_all(&out_dir).context("create output directory")?;
 

@@ -36,6 +36,7 @@ mod shared_strings;
 mod styles;
 mod workbook;
 mod worksheet;
+mod xml;
 
 pub use error::{Error, Result};
 pub use shared_strings::{
@@ -43,7 +44,7 @@ pub use shared_strings::{
     StreamingSharedStrings, StreamingSharedStringsBuilder,
 };
 pub use styles::StyleInfo;
-pub use workbook::{export_xlsx_to_path, Limits, Options, SheetInfo, Workbook};
+pub use workbook::{Limits, Options, SheetInfo, Workbook, export_xlsx_to_path};
 
 /// Derives a CSV filename stem from a sheet name: lowercased ASCII
 /// alphanumerics, every other character mapped to `_`.
@@ -59,11 +60,7 @@ pub fn to_lowercase_filename(name: &str) -> String {
         })
         .collect();
 
-    if s.is_empty() {
-        "sheet".to_string()
-    } else {
-        s
-    }
+    if s.is_empty() { "sheet".to_string() } else { s }
 }
 
 #[cfg(test)]
@@ -72,7 +69,10 @@ mod tests {
 
     #[test]
     fn normalizes_sheet_names() {
-        assert_eq!(to_lowercase_filename("Financial Sheet & Stuff!"), "financial_sheet___stuff_");
+        assert_eq!(
+            to_lowercase_filename("Financial Sheet & Stuff!"),
+            "financial_sheet___stuff_"
+        );
         assert_eq!(to_lowercase_filename(""), "sheet");
         assert_eq!(to_lowercase_filename("data-2024_v2"), "data-2024_v2");
     }

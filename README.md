@@ -19,7 +19,7 @@ libxcsv does one job and does it at scale: convert Excel `.xlsx` worksheets to C
 
 ```toml
 [dependencies]
-libxcsv = "0.2"
+libxcsv = "0.4"
 ```
 
 Convert an entire workbook, one CSV per sheet:
@@ -225,16 +225,25 @@ xcsv input.xlsx export -o out/ --low-memory
 
 Behaviour notes:
 
-- Empty cells are preserved as empty fields based on cell coordinates
-- Excel serial dates are converted to ISO 8601 (`44927.0` → `2023-01-01T00:00:00.000Z`)
-- Supported cell types: shared strings, inline strings, booleans, formula results (`str`), error values (`#ERROR:...`), and numbers with date-style detection
-- Row lengths may vary across the file when trailing empty cells are omitted by Excel
+- The output matches `qsv excel` byte for byte, apart from the two cases below. `tests/qsv_parity.rs` checks it, also against your own workbooks
+- Dates are written as `2023-01-01`, with a time only when the cell has one (`2023-01-01 08:30:00`). Excel dates have no time zone, so none is written
+- Elapsed time (`[h]:mm`) is written as an ISO 8601 duration (`PT129600S`)
+- The first row is the header: dates in it are written as their serial number
+- Numbers use the shortest text for the same value (`280.02999999999997` → `280.03`)
+- Booleans are `true` and `false`, errors are written as Excel shows them (`#N/A`)
+- Formula cells give their last calculated result, or an empty field if the file has none
+- Blank rows and columns around the data are left out, those in between are kept, and all rows have the same number of fields. To find the columns, the start of each sheet is read twice, or all of it if its `<dimension>` is missing or larger than the data
+
+Different from qsv on purpose:
+
+- Whole numbers with more digits than an `f64` can hold keep every digit; qsv rounds them
+- An unknown error value or shared-string index does not fail the sheet
 
 ## Limits and guarantees
 
 - Only `.xlsx` (Office Open XML) is supported; legacy `.xls` is not
 - Date detection is style-based (built-in and custom `numFmt` heuristics)
-- Cells referencing an out-of-range shared-string index resolve to an empty string (lenient, matching 0.1.x output)
+- Cells referencing an out-of-range shared-string index resolve to an empty string (lenient)
 - All resource limits fail explicitly with a typed error - nothing is ever truncated silently
 - Defaults are generous multiples of Excel's own maxima (1,048,576 rows × 16,384 columns, 32,767 chars/cell), so ordinary workbooks never hit them
 

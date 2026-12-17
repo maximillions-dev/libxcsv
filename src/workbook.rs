@@ -17,11 +17,11 @@ use zip::result::ZipError;
 
 use crate::error::{Error, Result};
 use crate::shared_strings::{
-    parse_shared_strings, read_shared_strings, InMemorySharedStrings, SharedStringResolver,
-    SharedStringsMode, StreamingSharedStrings,
+    InMemorySharedStrings, SharedStringResolver, SharedStringsMode, StreamingSharedStrings,
+    parse_shared_strings, read_shared_strings,
 };
-use crate::styles::{parse_styles, StyleInfo};
-use crate::worksheet::export_sheet_xml;
+use crate::styles::{StyleInfo, parse_styles};
+use crate::worksheet::{export_sheet_xml, find_columns};
 
 fn tag_eq_ignore_case(actual: &[u8], expect: &str) -> bool {
     actual.eq_ignore_ascii_case(expect.as_bytes())
@@ -40,8 +40,7 @@ pub(crate) fn parse_workbook_rels<R: std::io::BufRead>(
     let mut map = std::collections::BTreeMap::new();
     loop {
         match xml.read_event_into(&mut buf) {
-            Ok(quick_xml::events::Event::Empty(e))
-            | Ok(quick_xml::events::Event::Start(e)) => {
+            Ok(quick_xml::events::Event::Empty(e)) | Ok(quick_xml::events::Event::Start(e)) => {
                 if tag_eq_ignore_case(e.name().as_ref(), "Relationship") {
                     let mut id = None;
                     let mut target = None;
@@ -55,18 +54,32 @@ pub(crate) fn parse_workbook_rels<R: std::io::BufRead>(
                     });
 
                     if let (Some(id), Some(target)) = (id, target) {
-                        map.insert(id, format!("xl/{}", target.trim_start_matches('/')));
+                        map.insert(id, resolve_target(&target));
                     }
                 }
             }
             Ok(quick_xml::events::Event::Eof) => break,
-            Err(e) => return Err(Error::Xml { part: "workbook.rels", source: e }),
+            Err(e) => {
+                return Err(Error::Xml {
+                    part: "workbook.rels",
+                    source: e,
+                });
+            }
             _ => {}
         }
         buf.clear();
     }
     debug!(rel_count = map.len(), "Parsed workbook relationships");
     Ok(map)
+}
+
+/// ZIP path of a relationship target. A leading `/` means the package root,
+/// which openpyxl uses; anything else is relative to `xl/`.
+fn resolve_target(target: &str) -> String {
+    match target.strip_prefix('/') {
+        Some(absolute) => absolute.to_string(),
+        None => format!("xl/{}", target.trim_start_matches("./")),
+    }
 }
 
 /// Extracts sheets and the date-system flag from `xl/workbook.xml`.
@@ -81,40 +94,48 @@ pub(crate) fn parse_workbook<R: std::io::BufRead>(
     let mut is_1904 = false;
     loop {
         match xml.read_event_into(&mut buf) {
-            Ok(quick_xml::events::Event::Empty(e))
-            | Ok(quick_xml::events::Event::Start(e)) => match e.name().as_ref() {
-                b"sheet" => {
-                    let mut name = None;
-                    let mut r_id = None;
+            Ok(quick_xml::events::Event::Empty(e)) | Ok(quick_xml::events::Event::Start(e)) => {
+                match e.name().as_ref() {
+                    b"sheet" => {
+                        let mut name = None;
+                        let mut r_id = None;
 
-                    e.attributes().flatten().for_each(|a| match a.key.as_ref() {
-                        b"name" => name = Some(String::from_utf8_lossy(&a.value).into_owned()),
-                        b"id" | b"r:id" => {
-                            r_id = Some(String::from_utf8_lossy(&a.value).into_owned())
-                        }
-                        _ => {}
-                    });
+                        e.attributes().flatten().for_each(|a| match a.key.as_ref() {
+                            b"name" => name = a.unescape_value().ok().map(|v| v.into_owned()),
+                            b"id" | b"r:id" => {
+                                r_id = Some(String::from_utf8_lossy(&a.value).into_owned())
+                            }
+                            _ => {}
+                        });
 
-                    if let (Some(name), Some(rid)) = (name, r_id)
-                        && let Some(target) = rels.get(&rid) {
+                        if let (Some(name), Some(rid)) = (name, r_id)
+                            && let Some(target) = rels.get(&rid)
+                        {
                             sheets.push(SheetInfo {
                                 name,
                                 path_in_zip: target.clone(),
                             });
                         }
-                }
-                b"workbookPr" => {
-                    e.attributes().flatten().for_each(|a| {
-                        if a.key.as_ref() == b"date1904"
-                            && let Ok(val) = a.decode_and_unescape_value(&xml) {
+                    }
+                    b"workbookPr" => {
+                        e.attributes().flatten().for_each(|a| {
+                            if a.key.as_ref() == b"date1904"
+                                && let Ok(val) = a.decode_and_unescape_value(&xml)
+                            {
                                 is_1904 = val == "1" || val == "true";
                             }
-                    });
+                        });
+                    }
+                    _ => {}
                 }
-                _ => {}
-            },
+            }
             Ok(quick_xml::events::Event::Eof) => break,
-            Err(e) => return Err(Error::Xml { part: "workbook", source: e }),
+            Err(e) => {
+                return Err(Error::Xml {
+                    part: "workbook",
+                    source: e,
+                });
+            }
             _ => {}
         }
         buf.clear();
@@ -293,7 +314,8 @@ impl<R: Read + Seek> Workbook<R> {
         F: FnMut(&str) -> Result<()>,
     {
         let max = self.options.limits.max_shared_string_bytes;
-        if let Some(reader) = open_optional_part(&mut self.zip, SHARED_STRINGS_PART, &self.options)? {
+        if let Some(reader) = open_optional_part(&mut self.zip, SHARED_STRINGS_PART, &self.options)?
+        {
             parse_shared_strings(reader, max, f)?;
         }
         Ok(())
@@ -304,6 +326,10 @@ impl<R: Read + Seek> Workbook<R> {
     /// Records are written incrementally; the CSV output is never materialized
     /// in memory. Backpressure is whatever `writer` provides: a writer that
     /// blocks on a full channel or socket stops the conversion.
+    ///
+    /// The start of the sheet is read twice, to find its columns. That can be
+    /// the whole sheet if `<dimension>` is missing or larger than the data.
+    /// Nothing is written for a sheet without values.
     pub fn export_sheet<W: Write>(&mut self, index: usize, writer: W) -> Result<()> {
         let sheet = match self.sheets.get(index) {
             Some(sheet) => sheet.clone(),
@@ -311,22 +337,31 @@ impl<R: Read + Seek> Workbook<R> {
                 return Err(Error::UnknownSheet {
                     index,
                     count: self.sheets.len(),
-                })
+                });
             }
         };
         self.ensure_shared_strings()?;
         self.ensure_styles()?;
 
         let reader = open_part(&mut self.zip, &sheet.path_in_zip, &self.options)?;
+        let Some(columns) = find_columns(reader, &self.options)? else {
+            return Ok(());
+        };
+        let reader = open_part(&mut self.zip, &sheet.path_in_zip, &self.options)?;
         let resolver: &dyn SharedStringResolver = self
             .shared_strings
             .as_deref()
             .expect("ensure_shared_strings loaded a resolver");
-        let styles: &[StyleInfo] = self
-            .styles
-            .as_deref()
-            .expect("ensure_styles loaded styles");
-        export_sheet_xml(reader, resolver, styles, self.is_1904, writer, &self.options)
+        let styles: &[StyleInfo] = self.styles.as_deref().expect("ensure_styles loaded styles");
+        export_sheet_xml(
+            reader,
+            columns,
+            resolver,
+            styles,
+            self.is_1904,
+            writer,
+            &self.options,
+        )
     }
 
     /// Exports the worksheet at `index` to a CSV file at `path`.
@@ -380,8 +415,9 @@ fn open_part<'a, R: Read + Seek>(
     name: &str,
     options: &Options,
 ) -> Result<PartReader<'a, R>> {
-    open_optional_part(zip, name, options)?
-        .ok_or_else(|| Error::MissingPart { name: name.to_string() })
+    open_optional_part(zip, name, options)?.ok_or_else(|| Error::MissingPart {
+        name: name.to_string(),
+    })
 }
 
 /// Opens a ZIP part, enforcing the unpacked-size limit, wrapped in a bounded
@@ -478,9 +514,8 @@ mod tests {
         let mut buf = std::io::Cursor::new(Vec::new());
         {
             let mut zip = zip::ZipWriter::new(&mut buf);
-            let options =
-                zip::write::SimpleFileOptions::default()
-                    .compression_method(zip::CompressionMethod::Stored);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
             for (name, data) in parts {
                 zip.start_file(*name, options).unwrap();
                 zip.write_all(data).unwrap();
@@ -612,6 +647,9 @@ mod tests {
         workbook.with_shared_strings(Box::new(Shouty));
         let mut out = Vec::new();
         workbook.export_sheet(0, &mut out).unwrap();
-        assert_eq!(String::from_utf8(out).unwrap(), "LOUD,LOUD\n10.123,-20.456\n");
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "LOUD,LOUD\n10.123,-20.456\n"
+        );
     }
 }

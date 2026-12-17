@@ -1,8 +1,8 @@
 use assert_cmd::prelude::*;
-use std::process::Command;
-use tempfile::tempdir;
 use std::fs;
 use std::io::Write;
+use std::process::Command;
+use tempfile::tempdir;
 
 #[test]
 fn test_export_command() {
@@ -13,9 +13,11 @@ fn test_export_command() {
     // Create a dummy xlsx file
     let xlsx_path = dir.path().join("input.xlsx");
     let mut zip = zip::ZipWriter::new(fs::File::create(&xlsx_path).unwrap());
-    let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
 
-    zip.start_file("xl/_rels/workbook.xml.rels", options).unwrap();
+    zip.start_file("xl/_rels/workbook.xml.rels", options)
+        .unwrap();
     zip.write_all(br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
     <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
@@ -30,7 +32,8 @@ fn test_export_command() {
 </workbook>"#).unwrap();
 
     zip.start_file("xl/worksheets/sheet1.xml", options).unwrap();
-    zip.write_all(br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    zip.write_all(
+        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
     <sheetData>
         <row r="1">
@@ -42,18 +45,26 @@ fn test_export_command() {
             <c r="B2"><v>-20.456</v></c>
         </row>
     </sheetData>
-</worksheet>"#).unwrap();
+</worksheet>"#,
+    )
+    .unwrap();
 
     zip.start_file("xl/sharedStrings.xml", options).unwrap();
-    zip.write_all(br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    zip.write_all(
+        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="2" uniqueCount="2">
     <si><t>origin_latitude</t></si>
     <si><t>origin_longitude</t></si>
-</sst>"#).unwrap();
+</sst>"#,
+    )
+    .unwrap();
 
     zip.finish().unwrap();
 
-    cmd.arg(&xlsx_path).arg("export").arg("--out-dir").arg(&out_dir);
+    cmd.arg(&xlsx_path)
+        .arg("export")
+        .arg("--out-dir")
+        .arg(&out_dir);
     cmd.assert().success();
 
     let csv_path = out_dir.join("sheet1.csv");

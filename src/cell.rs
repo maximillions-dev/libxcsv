@@ -1,5 +1,7 @@
 //! Cell references and cell value conversion.
 
+use std::borrow::Cow;
+
 use crate::error::Result;
 use crate::shared_strings::SharedStringResolver;
 use crate::styles::StyleInfo;
@@ -46,93 +48,153 @@ pub(crate) fn parse_cell_ref(s: &str) -> Option<CellRef> {
     })
 }
 
-// Excel date/time utilities
-// Excel stores dates as serial numbers: days since 1900-01-01 (with 1900 incorrectly treated as leap year)
+const MS_PER_DAY: f64 = 86_400_000.0;
 
-const SECONDS_PER_DAY: f64 = 86400.0;
-
-pub(crate) fn excel_serial_to_iso_date(serial: f64, is_1904: bool) -> Option<String> {
-    let excel_epoch_days = if is_1904 {
-        24107 // Days from 1970-01-01 to 1904-01-01
-    } else {
-        25569 // Days from 1970-01-01 to 1900-01-01
-    };
-
-    let days = serial.floor() as i32;
-    let time_fraction = serial - days as f64;
-
-    // In the 1900 system, Excel incorrectly treats 1900 as a leap year.
-    // This means any date after Feb 28, 1900, is off by one.
-    // Serial numbers 1-59 are unaffected. 60 is "Feb 29, 1900". 61 is Mar 1, 1900.
-    // Our epoch calculation for 1900 already accounts for this by starting from 1899-12-30,
-    // so we don't need a special adjustment here if using a correct epoch day count.
-    // The constant 25569 = days between 1970-01-01 and 1899-12-30.
-
-    let unix_days = days - excel_epoch_days;
-    let unix_seconds =
-        (unix_days as f64 * SECONDS_PER_DAY) + (time_fraction * SECONDS_PER_DAY).round();
-
-    let datetime = chrono::DateTime::from_timestamp(unix_seconds as i64, 0)?;
-    Some(datetime.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
+/// What a cell holds: its `t` attribute.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) enum CellKind {
+    /// Also dates, which are numbers with a date format.
+    #[default]
+    Number,
+    SharedString,
+    /// The text of a formula, or an ISO 8601 date.
+    Text,
+    InlineText,
+    Boolean,
+    Error,
 }
 
-/// Converts the accumulated text of a worksheet cell into its final CSV field
-/// value, applying cell-type and style (date) rules.
-pub(crate) fn convert_cell_value(
-    cell_type: Option<&str>,
-    cell_val: &str,
-    cell_style_idx: Option<u32>,
-    styles: &[StyleInfo],
-    shared_strings: &dyn SharedStringResolver,
-    is_1904: bool,
-) -> Result<String> {
-    let v = match cell_type {
-        Some("s") => {
-            // Out-of-range or unparseable indexes resolve to "" (lenient,
-            // preserved from 0.1.x); genuine resolver errors propagate.
-            match cell_val.trim().parse::<u32>() {
-                Ok(idx) => shared_strings.resolve(idx)?.into_owned(),
-                Err(_) => String::new(),
-            }
+impl CellKind {
+    pub(crate) fn parse(attribute: &[u8]) -> Self {
+        match attribute {
+            b"s" => Self::SharedString,
+            b"str" | b"d" => Self::Text,
+            b"inlineStr" => Self::InlineText,
+            b"b" => Self::Boolean,
+            b"e" => Self::Error,
+            _ => Self::Number,
         }
-        Some("b") => {
-            if cell_val.trim() == "1" {
-                "TRUE"
-            } else {
-                "FALSE"
-            }
-            .to_string()
-        }
-        Some("inlineStr") | Some("str") => cell_val.to_string(),
-        Some("e") => {
-            format!("#ERROR:{}", cell_val)
-        }
-        _ => {
-            // Numeric value
-            match cell_val.trim().parse::<f64>() {
-                Ok(num) => {
-                    let is_date_style = cell_style_idx
-                        .and_then(|idx| styles.get(idx as usize))
-                        .is_some_and(|style_info| style_info.is_date);
+    }
+}
 
-                    if is_date_style {
-                        excel_serial_to_iso_date(num, is_1904)
-                            .unwrap_or_else(|| cell_val.to_string())
-                    } else {
-                        cell_val.to_string()
-                    }
-                }
-                Err(_) => cell_val.to_string(),
-            }
-        }
+/// Formats an Excel serial date: `2026-01-22`, or `2026-01-22 08:00:00` when it
+/// has a time, with milliseconds if there are any. Excel dates have no time zone.
+fn format_date(serial: f64, is_1904: bool) -> Option<String> {
+    // Days from each system's day 0 to 1970-01-01.
+    let epoch_days = if is_1904 {
+        24107.0
+    } else if serial < 60.0 {
+        // Excel has a 29 February 1900 (serial 60) that never existed, so dates
+        // before it are one day later than counting back from today gives.
+        25568.0
+    } else {
+        25569.0
     };
-    Ok(v)
+
+    // Rounded as a whole, so 23:59:59.9999 becomes the next day.
+    let unix_ms = ((serial - epoch_days) * MS_PER_DAY).round();
+    let datetime = chrono::DateTime::from_timestamp_millis(unix_ms as i64)?;
+    let format = if unix_ms % MS_PER_DAY == 0.0 {
+        "%Y-%m-%d"
+    } else if unix_ms % 1000.0 == 0.0 {
+        "%Y-%m-%d %H:%M:%S"
+    } else {
+        "%Y-%m-%d %H:%M:%S%.3f"
+    };
+    Some(datetime.format(format).to_string())
+}
+
+/// Formats an amount of days as an ISO 8601 duration, such as `PT129600S`.
+fn format_duration(days: f64) -> Option<String> {
+    let ms = (days * MS_PER_DAY).round() as i64;
+    Some(chrono::TimeDelta::try_milliseconds(ms)?.to_string())
+}
+
+/// Files store numbers with 17 digits (`280.02999999999997`). This gives the
+/// shortest text for the same number (`280.03`), with an exponent for whole
+/// numbers beyond an i64 and fractions below 0.00001.
+fn format_number(num: f64) -> String {
+    if num.fract() == 0.0 && num.abs() < i64::MAX as f64 {
+        return (num as i64).to_string();
+    }
+    let mut buffer = ryu::Buffer::new();
+    let text = buffer.format(num);
+    match text.split_once('e') {
+        Some((digits, exponent)) if !exponent.starts_with('-') => format!("{digits}e+{exponent}"),
+        _ => text.to_string(),
+    }
+}
+
+/// The digits of a whole number that an f64 cannot hold exactly, such as an
+/// 18-digit shipping code. Rounding those would make them point at something else.
+fn exact_integer(stored: &str, num: f64) -> Option<String> {
+    // All integers of up to 15 digits fit.
+    if stored.len() <= 15 {
+        return None;
+    }
+    let integer: i128 = stored.parse().ok()?;
+    (num as i128 != integer).then(|| integer.to_string())
+}
+
+/// Converts the stored text of a cell that has a value into its CSV field.
+///
+/// `in_header` is for the first row, where numbers are written without their
+/// format.
+pub(crate) fn convert_cell_value<'a>(
+    kind: CellKind,
+    stored: &'a str,
+    style: Option<u32>,
+    in_header: bool,
+    styles: &[StyleInfo],
+    shared_strings: &'a dyn SharedStringResolver,
+    is_1904: bool,
+) -> Result<Cow<'a, str>> {
+    Ok(match kind {
+        // Out-of-range or unparseable indexes resolve to "" (lenient, preserved
+        // from 0.1.x); genuine resolver errors propagate.
+        CellKind::SharedString => match stored.trim().parse::<u32>() {
+            Ok(index) => shared_strings.resolve(index)?,
+            Err(_) => Cow::Borrowed(""),
+        },
+        CellKind::Boolean => match stored.trim() {
+            "0" | "false" => Cow::Borrowed("false"),
+            _ => Cow::Borrowed("true"),
+        },
+        CellKind::Text | CellKind::InlineText | CellKind::Error => Cow::Borrowed(stored),
+        CellKind::Number => {
+            let num = match stored.parse::<f64>() {
+                Ok(num) if num.is_finite() => num,
+                _ => return Ok(Cow::Borrowed(stored)),
+            };
+            if in_header {
+                return Ok(exact_integer(stored, num)
+                    .unwrap_or_else(|| num.to_string())
+                    .into());
+            }
+            let style = style.and_then(|index| styles.get(index as usize));
+            let formatted = match style {
+                Some(style) if style.is_duration => format_duration(num),
+                Some(style) if style.is_date => format_date(num, is_1904),
+                _ => None,
+            };
+            formatted
+                .or_else(|| exact_integer(stored, num))
+                .unwrap_or_else(|| format_number(num))
+                .into()
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::shared_strings::InMemorySharedStrings;
+
+    fn convert(kind: CellKind, stored: &str, strings: &InMemorySharedStrings) -> String {
+        convert_cell_value(kind, stored, None, false, &[], strings, false)
+            .unwrap()
+            .into_owned()
+    }
 
     #[test]
     fn parses_cell_references() {
@@ -144,42 +206,11 @@ mod tests {
     }
 
     #[test]
-    fn converts_boolean_and_error_values() {
-        let empty = InMemorySharedStrings::empty();
-        assert_eq!(
-            convert_cell_value(Some("b"), "1", None, &[], &empty, false).unwrap(),
-            "TRUE"
-        );
-        assert_eq!(
-            convert_cell_value(Some("b"), "0", None, &[], &empty, false).unwrap(),
-            "FALSE"
-        );
-        assert_eq!(
-            convert_cell_value(Some("e"), "#N/A", None, &[], &empty, false).unwrap(),
-            "#ERROR:#N/A"
-        );
-    }
-
-    #[test]
-    fn converts_date_serial_with_style() {
-        let styles = vec![StyleInfo { is_date: true }];
-        // 44927 = 2023-01-01 in the 1900 system.
-        assert_eq!(
-            convert_cell_value(None, "44927", Some(0), &styles, &InMemorySharedStrings::empty(), false)
-                .unwrap(),
-            "2023-01-01T00:00:00.000Z"
-        );
-    }
-
-    #[test]
     fn resolves_shared_strings_leniently() {
         let strings = InMemorySharedStrings::from_table(vec!["hello".to_string()]);
         // Valid index resolves; out-of-range indexes become an empty string.
-        assert_eq!(
-            convert_cell_value(Some("s"), "0", None, &[], &strings, false).unwrap(),
-            "hello"
-        );
-        assert_eq!(convert_cell_value(Some("s"), "99", None, &[], &strings, false).unwrap(), "");
-        assert_eq!(convert_cell_value(Some("s"), "abc", None, &[], &strings, false).unwrap(), "");
+        assert_eq!(convert(CellKind::SharedString, "0", &strings), "hello");
+        assert_eq!(convert(CellKind::SharedString, "99", &strings), "");
+        assert_eq!(convert(CellKind::SharedString, "abc", &strings), "");
     }
 }

@@ -1,49 +1,161 @@
 //! Incremental worksheet XML → CSV conversion.
 //!
-//! Rows are parsed event-by-event and written incrementally; the worksheet is
-//! never materialized in memory. Memory use is bounded by the XML scratch
-//! buffer, the current row, the current cell, and the CSV writer buffer - all
-//! configurable via [`crate::workbook::Options`].
+//! Cells are parsed event-by-event and rows are written incrementally; the
+//! worksheet is never materialized in memory. Memory use is bounded by the XML
+//! scratch buffer, the current row, the current cell, and the CSV writer buffer -
+//! all configurable via [`crate::workbook::Options`].
 
 use std::io::{BufRead, Write};
+use std::ops::ControlFlow;
 
 use csv::WriterBuilder;
-use quick_xml::events::Event;
+use quick_xml::events::{BytesStart, Event};
 use quick_xml::reader::Reader;
 use tracing::{debug, instrument};
 
-use crate::cell::{convert_cell_value, parse_cell_ref};
+use crate::cell::{CellKind, convert_cell_value, parse_cell_ref};
 use crate::error::{Error, Result};
 use crate::shared_strings::SharedStringResolver;
 use crate::styles::StyleInfo;
-use crate::workbook::Options;
+use crate::workbook::{Limits, Options};
+use crate::xml::decode_text;
+
+/// The columns of a sheet's CSV, 1-based: from the first to the last that has a
+/// value in any row.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Columns {
+    first: u32,
+    last: u32,
+}
+
+/// Finds the columns of a sheet, or `None` if it has no values.
+///
+/// They must be known before the first row is written. Reading stops early once
+/// the cells reach column A and the last column of `<dimension>`, usually in the
+/// header row. The dimension alone is not enough: it also covers cells with only
+/// formatting. If it is too small, rows beyond it come out longer than the rest.
+#[instrument(level = "debug", skip_all)]
+pub(crate) fn find_columns(reader: impl BufRead, options: &Options) -> Result<Option<Columns>> {
+    let mut columns: Option<Columns> = None;
+    let mut declared_last = None;
+    read_sheet(reader, options, |item| {
+        match item {
+            Item::Dimension(range) => {
+                // A single cell means nothing: streaming writers put `A1` there
+                // before they know the size.
+                declared_last = range
+                    .split_once(':')
+                    .and_then(|(_, last)| parse_cell_ref(last))
+                    .filter(|last| last.row > 1)
+                    .map(|last| last.col);
+            }
+            Item::Cell { col, .. } => {
+                let found = columns.get_or_insert(Columns {
+                    first: col,
+                    last: col,
+                });
+                found.first = found.first.min(col);
+                found.last = found.last.max(col);
+                if found.first == 1 && Some(found.last) == declared_last {
+                    return Ok(ControlFlow::Break(()));
+                }
+            }
+        }
+        Ok(ControlFlow::Continue(()))
+    })?;
+    Ok(columns)
+}
 
 /// Converts one worksheet XML stream, writing CSV records to `writer`.
+///
+/// Starts at the first row with a value and ends at the last. All rows have the
+/// same number of fields.
 #[instrument(level = "debug", skip_all)]
 pub(crate) fn export_sheet_xml<W: Write>(
     reader: impl BufRead,
+    columns: Columns,
     resolver: &dyn SharedStringResolver,
     styles: &[StyleInfo],
     is_1904: bool,
     writer: W,
     options: &Options,
 ) -> Result<()> {
-    let limits = &options.limits;
-    let mut xml = Reader::from_reader(reader);
-    let mut buf = Vec::with_capacity(options.xml_buffer_size);
     let mut wtr = WriterBuilder::new()
         .flexible(true)
         .delimiter(options.delimiter)
         .buffer_capacity(options.csv_buffer_size)
         .from_writer(writer);
 
-    let mut num_columns: Option<usize> = None;
-    let mut current_row_idx: u32 = 0;
-    let mut row_vals: Vec<String> = Vec::new();
-    let mut cell_col: Option<u32> = None;
-    let mut cell_type: Option<String> = None;
-    let mut cell_style_idx: Option<u32> = None;
-    let mut cell_val: String = String::new();
+    let width = (columns.last - columns.first + 1) as usize;
+    let mut fields = vec![String::new(); width];
+    let mut current_row = None;
+    let mut is_header = true;
+
+    read_sheet(reader, options, |item| {
+        let Item::Cell { row, col, cell } = item else {
+            return Ok(ControlFlow::Continue(()));
+        };
+        if current_row != Some(row) {
+            if let Some(previous) = current_row {
+                wtr.write_record(&fields)?;
+                fields.truncate(width);
+                fields.iter_mut().for_each(String::clear);
+                is_header = false;
+                for _ in previous + 1..row {
+                    wtr.write_record(&fields)?;
+                }
+            }
+            current_row = Some(row);
+        }
+        // Never before `first`: that is 1 unless the whole sheet was searched.
+        let index = (col - columns.first) as usize;
+        if index >= fields.len() {
+            fields.resize(index + 1, String::new());
+        }
+        let value = convert_cell_value(
+            cell.kind,
+            &cell.text,
+            cell.style.filter(|_| !is_header),
+            is_header,
+            styles,
+            resolver,
+            is_1904,
+        )?;
+        fields[index].clear();
+        fields[index].push_str(&value);
+        Ok(ControlFlow::Continue(()))
+    })?;
+    if current_row.is_some() {
+        wtr.write_record(&fields)?;
+    }
+    wtr.flush()?;
+    debug!(last_row = current_row, "Exported sheet to CSV");
+    Ok(())
+}
+
+enum Item<'a> {
+    /// The `ref` of `<dimension>`, such as `A1:AF2000`.
+    Dimension(&'a str),
+    /// A cell that has a value.
+    Cell { row: u32, col: u32, cell: &'a Cell },
+}
+
+/// Calls `f` for the dimension and every cell with a value, in file order, until
+/// it breaks.
+fn read_sheet(
+    reader: impl BufRead,
+    options: &Options,
+    mut f: impl FnMut(Item) -> Result<ControlFlow<()>>,
+) -> Result<()> {
+    let limits = &options.limits;
+    let mut xml = Reader::from_reader(reader);
+    let mut buf = Vec::with_capacity(options.xml_buffer_size);
+
+    let mut row: u32 = 0;
+    let mut col: u32 = 0;
+    let mut cell = Cell::default();
+    let mut in_text = false;
+    let mut in_phonetic = false;
     let mut depth: usize = 0;
 
     loop {
@@ -57,146 +169,192 @@ pub(crate) fn export_sheet_xml<W: Write>(
                         max: limits.max_xml_depth as u64,
                     });
                 }
-                if tag_eq_ignore_case(e.name().as_ref(), "row") {
-                    let mut r_attr = None;
-
-                    e.attributes().flatten().for_each(|a| {
-                        if a.key.as_ref() == b"r" {
-                            r_attr = String::from_utf8_lossy(&a.value).parse::<u32>().ok();
-                        }
-                    });
-
-                    let next = r_attr.unwrap_or(current_row_idx + 1);
-                    if next > limits.max_rows {
-                        return Err(Error::LimitExceeded {
-                            limit: "worksheet rows",
-                            value: next as u64,
-                            max: limits.max_rows as u64,
-                        });
+                match e.local_name().as_ref() {
+                    b"row" => {
+                        row = row_number(&e, row, limits)?;
+                        col = 0;
                     }
-                    while current_row_idx + 1 < next {
-                        wtr.write_record(std::iter::empty::<String>())?;
-                        current_row_idx += 1;
+                    b"c" => col = cell.start(&e, col, limits)?,
+                    // The value is in `<v>` or `<is><t>`. `<f>` is the formula.
+                    b"v" => {
+                        cell.has_v = true;
+                        in_text = !cell.is_inline;
                     }
-                    current_row_idx = next;
-                    row_vals.clear();
-                } else if tag_eq_ignore_case(e.name().as_ref(), "c") {
-                    cell_col = None;
-                    cell_type = None;
-                    cell_val.clear();
-                    cell_style_idx = None;
-                    let mut r_attr: Option<crate::cell::CellRef> = None;
-
-                    e.attributes()
-                        .flatten()
-                        .for_each(|a| match a.key.as_ref() {
-                            b"r" => {
-                                r_attr = parse_cell_ref(&String::from_utf8_lossy(&a.value));
-                            }
-                            b"t" => {
-                                cell_type = Some(String::from_utf8_lossy(&a.value).into_owned())
-                            }
-                            b"s" => {
-                                cell_style_idx =
-                                    String::from_utf8_lossy(&a.value).parse::<u32>().ok();
-                            }
-                            _ => {}
-                        });
-
-                    if let Some(cr) = r_attr {
-                        if cr.col > limits.max_cols {
-                            return Err(Error::LimitExceeded {
-                                limit: "worksheet columns",
-                                value: cr.col as u64,
-                                max: limits.max_cols as u64,
-                            });
-                        }
-                        cell_col = Some(cr.col);
-                    }
-                } else if tag_eq_ignore_case(e.name().as_ref(), "is") {
-                    cell_val.clear();
-                } else if tag_eq_ignore_case(e.name().as_ref(), "t") {
-                    // text will come in Text event
+                    b"is" => cell.start_inline(),
+                    b"t" => in_text = cell.is_inline && !in_phonetic,
+                    b"rPh" => in_phonetic = true,
+                    b"dimension" => read_dimension(&e, &mut f)?,
+                    _ => {}
                 }
             }
+            Ok(Event::Empty(e)) => match e.local_name().as_ref() {
+                b"row" => row = row_number(&e, row, limits)?,
+                b"c" => col = cell.start(&e, col, limits)?,
+                b"v" => cell.has_v = true,
+                b"is" => cell.start_inline(),
+                b"dimension" => read_dimension(&e, &mut f)?,
+                _ => {}
+            },
             Ok(Event::End(e)) => {
                 depth = depth.saturating_sub(1);
-                if tag_eq_ignore_case(e.name().as_ref(), "c") {
-                    let col = cell_col.unwrap_or((row_vals.len() as u32) + 1);
-                    let needed = col as usize;
-                    if row_vals.len() < needed {
-                        row_vals.resize(needed, String::new());
-                    }
-
-                    let v = convert_cell_value(
-                        cell_type.as_deref(),
-                        &cell_val,
-                        cell_style_idx,
-                        styles,
-                        resolver,
-                        is_1904,
-                    )?;
-                    row_vals[(col as usize) - 1] = v;
-
-                    cell_col = None;
-                    cell_type = None;
-                    cell_val.clear();
-                    cell_style_idx = None;
-                } else if tag_eq_ignore_case(e.name().as_ref(), "row") {
-                    if num_columns.is_none() {
-                        let last_non_empty = row_vals.iter().rposition(|c| !c.is_empty());
-                        num_columns = Some(last_non_empty.map_or(0, |i| i + 1));
-                    }
-                    if let Some(n) = num_columns
-                        && row_vals.len() < n {
-                            row_vals.resize(n, String::new());
+                match e.local_name().as_ref() {
+                    b"v" | b"t" => in_text = false,
+                    b"rPh" => in_phonetic = false,
+                    b"c" if cell.has_value() => {
+                        if f(Item::Cell {
+                            row,
+                            col,
+                            cell: &cell,
+                        })?
+                        .is_break()
+                        {
+                            return Ok(());
                         }
-                    wtr.write_record(row_vals.iter())?;
-                    row_vals.clear();
-                }
-            }
-            Ok(Event::Text(t)) => {
-                let txt = t
-                    .unescape()
-                    .map_err(|e| Error::Xml { part: "worksheet", source: e })?;
-                if !txt.is_empty() {
-                    let new_len = cell_val.len() + txt.len();
-                    if new_len > limits.max_cell_bytes {
-                        return Err(Error::LimitExceeded {
-                            limit: "cell size",
-                            value: new_len as u64,
-                            max: limits.max_cell_bytes as u64,
-                        });
                     }
-                    cell_val.push_str(&txt);
+                    _ => {}
                 }
             }
-            Ok(Event::Eof) => break,
-            Err(e) => return Err(Error::Xml { part: "worksheet", source: e }),
+            Ok(Event::Text(t)) if in_text => {
+                let text = decode_text(&t).map_err(|e| Error::Xml {
+                    part: "worksheet",
+                    source: e,
+                })?;
+                let new_len = cell.text.len() + text.len();
+                if new_len > limits.max_cell_bytes {
+                    return Err(Error::LimitExceeded {
+                        limit: "cell size",
+                        value: new_len as u64,
+                        max: limits.max_cell_bytes as u64,
+                    });
+                }
+                cell.text.push_str(&text);
+            }
+            Ok(Event::Eof) => return Ok(()),
+            Err(e) => {
+                return Err(Error::Xml {
+                    part: "worksheet",
+                    source: e,
+                });
+            }
             _ => {}
         }
         buf.clear();
     }
-    if !row_vals.is_empty() {
-        wtr.write_record(row_vals.iter())?;
+}
+
+/// The cell being read. Reused, so its text buffer is too.
+#[derive(Default)]
+struct Cell {
+    kind: CellKind,
+    style: Option<u32>,
+    text: String,
+    has_v: bool,
+    is_inline: bool,
+}
+
+impl Cell {
+    /// Starts a new cell and returns its 1-based column. Without a reference,
+    /// which is allowed, that is the one after `previous_col`.
+    fn start(&mut self, element: &BytesStart, previous_col: u32, limits: &Limits) -> Result<u32> {
+        self.kind = CellKind::default();
+        self.style = None;
+        self.text.clear();
+        self.has_v = false;
+        self.is_inline = false;
+
+        let mut col = previous_col + 1;
+        for a in element.attributes().flatten() {
+            match a.key.as_ref() {
+                b"r" => {
+                    if let Some(r) = parse_cell_ref(&String::from_utf8_lossy(&a.value)) {
+                        col = r.col;
+                    }
+                }
+                b"t" => self.kind = CellKind::parse(&a.value),
+                b"s" => self.style = String::from_utf8_lossy(&a.value).parse().ok(),
+                _ => {}
+            }
+        }
+        if col > limits.max_cols {
+            return Err(Error::LimitExceeded {
+                limit: "worksheet columns",
+                value: col as u64,
+                max: limits.max_cols as u64,
+            });
+        }
+        Ok(col)
     }
-    wtr.flush()?;
-    debug!(total_rows = current_row_idx, "Exported sheet to CSV");
+
+    fn start_inline(&mut self) {
+        self.is_inline = true;
+        self.text.clear();
+    }
+
+    /// Cells without a value only carry formatting or a formula that was never
+    /// calculated. An empty text is a value.
+    fn has_value(&self) -> bool {
+        match self.kind {
+            _ if self.is_inline => true,
+            CellKind::InlineText => false,
+            CellKind::Text => self.has_v,
+            _ => self.has_v && !self.text.is_empty(),
+        }
+    }
+}
+
+fn read_dimension(
+    element: &BytesStart,
+    f: &mut impl FnMut(Item) -> Result<ControlFlow<()>>,
+) -> Result<()> {
+    if let Some(range) = element
+        .attributes()
+        .flatten()
+        .find(|a| a.key.as_ref() == b"ref")
+    {
+        // Only cells can end the reading.
+        let _ = f(Item::Dimension(&String::from_utf8_lossy(&range.value)))?;
+    }
     Ok(())
 }
 
-fn tag_eq_ignore_case(actual: &[u8], expect: &str) -> bool {
-    actual.eq_ignore_ascii_case(expect.as_bytes())
-        || actual.ends_with(expect.as_bytes())
-        || actual.ends_with(expect.to_ascii_lowercase().as_bytes())
-        || actual.ends_with(expect.to_ascii_uppercase().as_bytes())
+/// The 1-based number of a `<row>`: its `r` attribute, or else the next one.
+fn row_number(element: &BytesStart, previous: u32, limits: &Limits) -> Result<u32> {
+    let explicit = element
+        .attributes()
+        .flatten()
+        .find(|a| a.key.as_ref() == b"r")
+        .and_then(|a| String::from_utf8_lossy(&a.value).parse().ok());
+    let row = explicit.unwrap_or(previous + 1);
+    if row > limits.max_rows {
+        return Err(Error::LimitExceeded {
+            limit: "worksheet rows",
+            value: row as u64,
+            max: limits.max_rows as u64,
+        });
+    }
+    Ok(row)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{export_sheet_xml as export, *};
     use crate::shared_strings::InMemorySharedStrings;
     use crate::workbook::Options;
+
+    /// Finds the columns and converts, like `Workbook::export_sheet`.
+    fn export_sheet_xml<W: Write>(
+        xml: &[u8],
+        resolver: &dyn SharedStringResolver,
+        styles: &[StyleInfo],
+        is_1904: bool,
+        writer: W,
+        options: &Options,
+    ) -> Result<()> {
+        match find_columns(xml, options)? {
+            Some(columns) => export(xml, columns, resolver, styles, is_1904, writer, options),
+            None => Ok(()),
+        }
+    }
 
     const WORKSHEET_XML: &str = r#"
         <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
@@ -215,8 +373,10 @@ mod tests {
 
     #[test]
     fn test_geo_coordinate_parsing_from_xml() {
-        let shared_strings =
-            InMemorySharedStrings::from_table(vec!["origin_latitude".into(), "origin_longitude".into()]);
+        let shared_strings = InMemorySharedStrings::from_table(vec![
+            "origin_latitude".into(),
+            "origin_longitude".into(),
+        ]);
         let mut out = Vec::new();
         export_sheet_xml(
             WORKSHEET_XML.as_bytes(),
@@ -228,7 +388,10 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(String::from_utf8(out).unwrap(), "origin_latitude,origin_longitude\n10.123,-20.456\n");
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "origin_latitude,origin_longitude\n10.123,-20.456\n"
+        );
     }
 
     /// A writer that fails after emitting `n` bytes.
@@ -257,9 +420,14 @@ mod tests {
 
     #[test]
     fn writer_failures_propagate() {
-        let shared_strings =
-            InMemorySharedStrings::from_table(vec!["origin_latitude".into(), "origin_longitude".into()]);
-        let mut out = FailingWriter { n: 8, failed: false };
+        let shared_strings = InMemorySharedStrings::from_table(vec![
+            "origin_latitude".into(),
+            "origin_longitude".into(),
+        ]);
+        let mut out = FailingWriter {
+            n: 8,
+            failed: false,
+        };
         let err = export_sheet_xml(
             WORKSHEET_XML.as_bytes(),
             &shared_strings,
@@ -269,7 +437,10 @@ mod tests {
             &Options::default(),
         )
         .unwrap_err();
-        assert!(matches!(err, Error::Io(_)), "expected Io error, got {err:?}");
+        assert!(
+            matches!(err, Error::Io(_)),
+            "expected Io error, got {err:?}"
+        );
     }
 
     #[test]
@@ -292,7 +463,13 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            matches!(err, Error::LimitExceeded { limit: "cell size", .. }),
+            matches!(
+                err,
+                Error::LimitExceeded {
+                    limit: "cell size",
+                    ..
+                }
+            ),
             "expected LimitExceeded, got {err:?}"
         );
     }
@@ -342,7 +519,15 @@ mod tests {
             ..Options::default()
         };
         let mut writer = OneByteWriter { max_write: 0 };
-        export_sheet_xml(xml.as_bytes(), &shared_strings, &[], false, &mut writer, &options).unwrap();
+        export_sheet_xml(
+            xml.as_bytes(),
+            &shared_strings,
+            &[],
+            false,
+            &mut writer,
+            &options,
+        )
+        .unwrap();
         // csv::Writer flushes its internal buffer; single writes must never
         // exceed that buffer (plus one record's worth of slack).
         assert!(
