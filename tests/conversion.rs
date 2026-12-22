@@ -140,6 +140,47 @@ fn excel_character_escapes_are_decoded() {
     assert_eq!(csv, expected.repeat(3));
 }
 
+/// Since quick-xml 0.38 a reference such as `&amp;` is an event of its own,
+/// between two text events. Dropping it lost the character, and trimming the
+/// text around it lost the spaces (tafia/quick-xml#900).
+#[test]
+fn entity_references_keep_the_text_around_them() {
+    let text = "&amp;Foo &amp; Bar  &amp;  Baz Qux   Quux &lt;a&gt; &apos;s&apos;&amp;";
+    let csv = Book {
+        shared_strings: &format!("<si><t>{text}</t></si><si><r><t>{text}</t></r></si>"),
+        rows: &format!(
+            r#"<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>
+               <row r="2"><c r="A2" t="inlineStr"><is><t>{text}</t></is></c></row>
+               <row r="3"><c r="A3" t="str"><f>A1</f><v>{text}</v></c></row>"#
+        ),
+        ..Book::default()
+    }
+    .csv();
+    let expected = "&Foo & Bar  &  Baz Qux   Quux <a> 's'&";
+    assert_eq!(
+        csv,
+        format!("{expected},{expected}\n{expected},\n{expected},\n")
+    );
+}
+
+#[test]
+fn quotes_from_references_are_quoted_in_the_csv() {
+    let csv = rows_to_csv(
+        r#"<row r="1"><c r="A1" t="inlineStr"><is><t>say &quot;hi&quot;, then &#34;bye&#x22;</t></is></c></row>"#,
+    );
+    assert_eq!(csv, "\"say \"\"hi\"\", then \"\"bye\"\"\"\n");
+}
+
+/// A character reference is not a literal line break, so `&#13;` stays a
+/// carriage return. An Excel escape spelled with a reference is still one.
+#[test]
+fn character_references_are_resolved() {
+    let csv = rows_to_csv(
+        r#"<row r="1"><c r="A1" t="inlineStr"><is><t>&#65;&#x42;C &#x1F600; a&#13;&#10;b _x&#48;041_</t></is></c></row>"#,
+    );
+    assert_eq!(csv, "\"ABC 😀 a\r\nb A\"\n");
+}
+
 // --- numbers ----------------------------------------------------------------
 
 /// Excel stores 17 digits. The shortest text for the same f64 is what people typed.

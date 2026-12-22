@@ -7,6 +7,7 @@ use quick_xml::reader::Reader;
 use tracing::{debug, instrument};
 
 use crate::error::{Error, Result};
+use crate::xml::attr_value;
 
 /// Style metadata relevant to CSV conversion.
 #[derive(Debug, Clone, Default)]
@@ -32,8 +33,8 @@ pub fn parse_styles<R: std::io::BufRead>(reader: R) -> Result<Vec<StyleInfo>> {
      -> StyleInfo {
         let id = attrs
             .flatten()
-            .find(|a| a.key.as_ref() == b"numFmtId")
-            .and_then(|a| String::from_utf8_lossy(&a.value).parse::<u32>().ok());
+            .find(|a| a.key.as_ref() == "numFmtId")
+            .and_then(|a| attr_value(&a).parse::<u32>().ok());
         match id {
             Some(id) => match num_fmts.get(&id) {
                 Some(code) => classify_format(code),
@@ -49,16 +50,16 @@ pub fn parse_styles<R: std::io::BufRead>(reader: R) -> Result<Vec<StyleInfo>> {
     loop {
         match xml.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => match e.name().as_ref() {
-                b"numFmt" => {
+                "numFmt" => {
                     let mut num_fmt_id = None;
                     let mut format_code = None;
 
                     e.attributes().flatten().for_each(|a| match a.key.as_ref() {
-                        b"numFmtId" => {
-                            num_fmt_id = String::from_utf8_lossy(&a.value).parse::<u32>().ok();
+                        "numFmtId" => {
+                            num_fmt_id = attr_value(&a).parse::<u32>().ok();
                         }
-                        b"formatCode" => {
-                            format_code = Some(String::from_utf8_lossy(&a.value).into_owned());
+                        "formatCode" => {
+                            format_code = Some(a.value.into_owned()); // Raw: see `classify_format`.
                         }
                         _ => {}
                     });
@@ -72,8 +73,8 @@ pub fn parse_styles<R: std::io::BufRead>(reader: R) -> Result<Vec<StyleInfo>> {
                             source: e,
                         })?;
                 }
-                b"cellXfs" => in_cell_xfs = true,
-                b"xf" if in_cell_xfs => {
+                "cellXfs" => in_cell_xfs = true,
+                "xf" if in_cell_xfs => {
                     styles.push(process_xf(e.attributes(), &num_fmts));
                     xml.read_to_end_into(e.name(), &mut Vec::new())
                         .map_err(|e| Error::Xml {
@@ -84,16 +85,16 @@ pub fn parse_styles<R: std::io::BufRead>(reader: R) -> Result<Vec<StyleInfo>> {
                 _ => {}
             },
             Ok(Event::Empty(e)) => match e.name().as_ref() {
-                b"numFmt" => {
+                "numFmt" => {
                     let mut num_fmt_id = None;
                     let mut format_code = None;
 
                     e.attributes().flatten().for_each(|a| match a.key.as_ref() {
-                        b"numFmtId" => {
-                            num_fmt_id = String::from_utf8_lossy(&a.value).parse::<u32>().ok();
+                        "numFmtId" => {
+                            num_fmt_id = attr_value(&a).parse::<u32>().ok();
                         }
-                        b"formatCode" => {
-                            format_code = Some(String::from_utf8_lossy(&a.value).into_owned());
+                        "formatCode" => {
+                            format_code = Some(a.value.into_owned()); // Raw: see `classify_format`.
                         }
                         _ => {}
                     });
@@ -102,13 +103,13 @@ pub fn parse_styles<R: std::io::BufRead>(reader: R) -> Result<Vec<StyleInfo>> {
                         num_fmts.insert(id, code);
                     }
                 }
-                b"xf" if in_cell_xfs => {
+                "xf" if in_cell_xfs => {
                     styles.push(process_xf(e.attributes(), &num_fmts));
                 }
                 _ => {}
             },
             Ok(Event::End(e)) => {
-                if e.name().as_ref() == b"cellXfs" {
+                if e.name().as_ref() == "cellXfs" {
                     in_cell_xfs = false;
                 }
             }

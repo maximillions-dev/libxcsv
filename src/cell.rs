@@ -65,13 +65,13 @@ pub(crate) enum CellKind {
 }
 
 impl CellKind {
-    pub(crate) fn parse(attribute: &[u8]) -> Self {
+    pub(crate) fn parse(attribute: &str) -> Self {
         match attribute {
-            b"s" => Self::SharedString,
-            b"str" | b"d" => Self::Text,
-            b"inlineStr" => Self::InlineText,
-            b"b" => Self::Boolean,
-            b"e" => Self::Error,
+            "s" => Self::SharedString,
+            "str" | "d" => Self::Text,
+            "inlineStr" => Self::InlineText,
+            "b" => Self::Boolean,
+            "e" => Self::Error,
             _ => Self::Number,
         }
     }

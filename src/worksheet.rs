@@ -18,7 +18,7 @@ use crate::error::{Error, Result};
 use crate::shared_strings::SharedStringResolver;
 use crate::styles::StyleInfo;
 use crate::workbook::{Limits, Options};
-use crate::xml::decode_text;
+use crate::xml::{TextBuf, attr_value};
 
 /// The columns of a sheet's CSV, 1-based: from the first to the last that has a
 /// value in any row.
@@ -157,6 +157,7 @@ fn read_sheet(
     let mut in_text = false;
     let mut in_phonetic = false;
     let mut depth: usize = 0;
+    let mut text = TextBuf::default();
 
     loop {
         match xml.read_event_into(&mut buf) {
@@ -170,37 +171,42 @@ fn read_sheet(
                     });
                 }
                 match e.local_name().as_ref() {
-                    b"row" => {
+                    "row" => {
                         row = row_number(&e, row, limits)?;
                         col = 0;
                     }
-                    b"c" => col = cell.start(&e, col, limits)?,
+                    "c" => col = cell.start(&e, col, limits)?,
                     // The value is in `<v>` or `<is><t>`. `<f>` is the formula.
-                    b"v" => {
+                    "v" => {
                         cell.has_v = true;
                         in_text = !cell.is_inline;
                     }
-                    b"is" => cell.start_inline(),
-                    b"t" => in_text = cell.is_inline && !in_phonetic,
-                    b"rPh" => in_phonetic = true,
-                    b"dimension" => read_dimension(&e, &mut f)?,
+                    "is" => cell.start_inline(),
+                    "t" => in_text = cell.is_inline && !in_phonetic,
+                    "rPh" => in_phonetic = true,
+                    "dimension" => read_dimension(&e, &mut f)?,
                     _ => {}
                 }
             }
             Ok(Event::Empty(e)) => match e.local_name().as_ref() {
-                b"row" => row = row_number(&e, row, limits)?,
-                b"c" => col = cell.start(&e, col, limits)?,
-                b"v" => cell.has_v = true,
-                b"is" => cell.start_inline(),
-                b"dimension" => read_dimension(&e, &mut f)?,
+                "row" => row = row_number(&e, row, limits)?,
+                "c" => col = cell.start(&e, col, limits)?,
+                "v" => cell.has_v = true,
+                "is" => cell.start_inline(),
+                "dimension" => read_dimension(&e, &mut f)?,
                 _ => {}
             },
             Ok(Event::End(e)) => {
                 depth = depth.saturating_sub(1);
                 match e.local_name().as_ref() {
-                    b"v" | b"t" => in_text = false,
-                    b"rPh" => in_phonetic = false,
-                    b"c" if cell.has_value() => {
+                    "v" | "t" => {
+                        if in_text {
+                            text.finish_into(&mut cell.text);
+                        }
+                        in_text = false;
+                    }
+                    "rPh" => in_phonetic = false,
+                    "c" if cell.has_value() => {
                         if f(Item::Cell {
                             row,
                             col,
@@ -215,19 +221,15 @@ fn read_sheet(
                 }
             }
             Ok(Event::Text(t)) if in_text => {
-                let text = decode_text(&t).map_err(|e| Error::Xml {
+                text.push_text(&t);
+                check_cell_size(cell.text.len() + text.len(), limits)?;
+            }
+            Ok(Event::GeneralRef(r)) if in_text => {
+                text.push_ref(&r).map_err(|e| Error::Xml {
                     part: "worksheet",
                     source: e,
                 })?;
-                let new_len = cell.text.len() + text.len();
-                if new_len > limits.max_cell_bytes {
-                    return Err(Error::LimitExceeded {
-                        limit: "cell size",
-                        value: new_len as u64,
-                        max: limits.max_cell_bytes as u64,
-                    });
-                }
-                cell.text.push_str(&text);
+                check_cell_size(cell.text.len() + text.len(), limits)?;
             }
             Ok(Event::Eof) => return Ok(()),
             Err(e) => {
@@ -240,6 +242,17 @@ fn read_sheet(
         }
         buf.clear();
     }
+}
+
+fn check_cell_size(len: usize, limits: &Limits) -> Result<()> {
+    if len > limits.max_cell_bytes {
+        return Err(Error::LimitExceeded {
+            limit: "cell size",
+            value: len as u64,
+            max: limits.max_cell_bytes as u64,
+        });
+    }
+    Ok(())
 }
 
 /// The cell being read. Reused, so its text buffer is too.
@@ -265,13 +278,13 @@ impl Cell {
         let mut col = previous_col + 1;
         for a in element.attributes().flatten() {
             match a.key.as_ref() {
-                b"r" => {
-                    if let Some(r) = parse_cell_ref(&String::from_utf8_lossy(&a.value)) {
+                "r" => {
+                    if let Some(r) = parse_cell_ref(&attr_value(&a)) {
                         col = r.col;
                     }
                 }
-                b"t" => self.kind = CellKind::parse(&a.value),
-                b"s" => self.style = String::from_utf8_lossy(&a.value).parse().ok(),
+                "t" => self.kind = CellKind::parse(&a.value),
+                "s" => self.style = attr_value(&a).parse().ok(),
                 _ => {}
             }
         }
@@ -309,10 +322,10 @@ fn read_dimension(
     if let Some(range) = element
         .attributes()
         .flatten()
-        .find(|a| a.key.as_ref() == b"ref")
+        .find(|a| a.key.as_ref() == "ref")
     {
         // Only cells can end the reading.
-        let _ = f(Item::Dimension(&String::from_utf8_lossy(&range.value)))?;
+        let _ = f(Item::Dimension(&attr_value(&range)))?;
     }
     Ok(())
 }
@@ -322,8 +335,8 @@ fn row_number(element: &BytesStart, previous: u32, limits: &Limits) -> Result<u3
     let explicit = element
         .attributes()
         .flatten()
-        .find(|a| a.key.as_ref() == b"r")
-        .and_then(|a| String::from_utf8_lossy(&a.value).parse().ok());
+        .find(|a| a.key.as_ref() == "r")
+        .and_then(|a| attr_value(&a).parse().ok());
     let row = explicit.unwrap_or(previous + 1);
     if row > limits.max_rows {
         return Err(Error::LimitExceeded {

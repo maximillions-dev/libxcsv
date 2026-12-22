@@ -35,7 +35,7 @@ use quick_xml::reader::Reader;
 use tracing::{debug, instrument};
 
 use crate::error::{Error, Result};
-use crate::xml::decode_text;
+use crate::xml::TextBuf;
 
 /// Resolves shared-string indexes to their text.
 ///
@@ -558,13 +558,19 @@ pub(crate) fn parse_shared_strings<R: BufRead>(
     let mut in_si = false;
     let mut in_phonetic = false;
     let mut current = String::new();
+    let mut text = TextBuf::default();
     loop {
-        match xml.read_event_into(&mut buf) {
+        let event = xml.read_event_into(&mut buf);
+        // Text and references between two tags make up one piece of text.
+        if text.len() > 0 && !matches!(event, Ok(Event::Text(_) | Event::GeneralRef(_))) {
+            text.finish_into(&mut current);
+        }
+        match event {
             Ok(Event::Start(e)) => {
                 if tag_eq_ignore_case(e.name().as_ref(), "si") {
                     in_si = true;
                     current.clear();
-                } else if e.local_name().as_ref() == b"rPh" {
+                } else if e.local_name().as_ref() == "rPh" {
                     in_phonetic = true;
                 }
             }
@@ -580,30 +586,20 @@ pub(crate) fn parse_shared_strings<R: BufRead>(
                     f(&current)?;
                     count += 1;
                     in_si = false;
-                } else if e.local_name().as_ref() == b"rPh" {
+                } else if e.local_name().as_ref() == "rPh" {
                     in_phonetic = false;
                 }
             }
-            Ok(Event::Text(t)) => {
-                if in_si && !in_phonetic {
-                    // Due to quick-xml 0.38.3 (i assume 0.37+)
-                    // The config is unescaping everything way too early.
-                    // So we have reverted to 0.31.0 to have a functioning parser
-                    // to show correct characters like angle brackets.
-                    let text = decode_text(&t).map_err(|e| Error::Xml {
-                        part: "sharedStrings",
-                        source: e,
-                    })?;
-                    let new_len = current.len() + text.len();
-                    if new_len > max_string_bytes {
-                        return Err(Error::LimitExceeded {
-                            limit: "shared string size",
-                            value: new_len as u64,
-                            max: max_string_bytes as u64,
-                        });
-                    }
-                    current.push_str(&text);
-                }
+            Ok(Event::Text(t)) if in_si && !in_phonetic => {
+                text.push_text(&t);
+                check_string_size(current.len() + text.len(), max_string_bytes)?;
+            }
+            Ok(Event::GeneralRef(r)) if in_si && !in_phonetic => {
+                text.push_ref(&r).map_err(|e| Error::Xml {
+                    part: "sharedStrings",
+                    source: e,
+                })?;
+                check_string_size(current.len() + text.len(), max_string_bytes)?;
             }
             Ok(Event::Eof) => break,
             Err(e) => {
@@ -620,11 +616,22 @@ pub(crate) fn parse_shared_strings<R: BufRead>(
     Ok(count)
 }
 
-fn tag_eq_ignore_case(actual: &[u8], expect: &str) -> bool {
-    actual.eq_ignore_ascii_case(expect.as_bytes())
-        || actual.ends_with(expect.as_bytes())
-        || actual.ends_with(expect.to_ascii_lowercase().as_bytes())
-        || actual.ends_with(expect.to_ascii_uppercase().as_bytes())
+fn check_string_size(len: usize, max_string_bytes: usize) -> Result<()> {
+    if len > max_string_bytes {
+        return Err(Error::LimitExceeded {
+            limit: "shared string size",
+            value: len as u64,
+            max: max_string_bytes as u64,
+        });
+    }
+    Ok(())
+}
+
+fn tag_eq_ignore_case(actual: &str, expect: &str) -> bool {
+    actual.eq_ignore_ascii_case(expect)
+        || actual.ends_with(expect)
+        || actual.ends_with(&expect.to_ascii_lowercase())
+        || actual.ends_with(&expect.to_ascii_uppercase())
 }
 
 #[cfg(test)]

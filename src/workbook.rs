@@ -22,12 +22,13 @@ use crate::shared_strings::{
 };
 use crate::styles::{StyleInfo, parse_styles};
 use crate::worksheet::{export_sheet_xml, find_columns};
+use crate::xml::attr_value;
 
-fn tag_eq_ignore_case(actual: &[u8], expect: &str) -> bool {
-    actual.eq_ignore_ascii_case(expect.as_bytes())
-        || actual.ends_with(expect.as_bytes())
-        || actual.ends_with(expect.to_ascii_lowercase().as_bytes())
-        || actual.ends_with(expect.to_ascii_uppercase().as_bytes())
+fn tag_eq_ignore_case(actual: &str, expect: &str) -> bool {
+    actual.eq_ignore_ascii_case(expect)
+        || actual.ends_with(expect)
+        || actual.ends_with(&expect.to_ascii_lowercase())
+        || actual.ends_with(&expect.to_ascii_uppercase())
 }
 
 /// Maps `r:Id` to the full ZIP path of the target part.
@@ -46,10 +47,8 @@ pub(crate) fn parse_workbook_rels<R: std::io::BufRead>(
                     let mut target = None;
 
                     e.attributes().flatten().for_each(|a| match a.key.as_ref() {
-                        b"Id" | b"r:Id" => {
-                            id = Some(String::from_utf8_lossy(&a.value).into_owned())
-                        }
-                        b"Target" => target = Some(String::from_utf8_lossy(&a.value).into_owned()),
+                        "Id" | "r:Id" => id = Some(attr_value(&a).into_owned()),
+                        "Target" => target = Some(attr_value(&a).into_owned()),
                         _ => {}
                     });
 
@@ -96,15 +95,13 @@ pub(crate) fn parse_workbook<R: std::io::BufRead>(
         match xml.read_event_into(&mut buf) {
             Ok(quick_xml::events::Event::Empty(e)) | Ok(quick_xml::events::Event::Start(e)) => {
                 match e.name().as_ref() {
-                    b"sheet" => {
+                    "sheet" => {
                         let mut name = None;
                         let mut r_id = None;
 
                         e.attributes().flatten().for_each(|a| match a.key.as_ref() {
-                            b"name" => name = a.unescape_value().ok().map(|v| v.into_owned()),
-                            b"id" | b"r:id" => {
-                                r_id = Some(String::from_utf8_lossy(&a.value).into_owned())
-                            }
+                            "name" => name = Some(attr_value(&a).into_owned()),
+                            "id" | "r:id" => r_id = Some(attr_value(&a).into_owned()),
                             _ => {}
                         });
 
@@ -117,11 +114,10 @@ pub(crate) fn parse_workbook<R: std::io::BufRead>(
                             });
                         }
                     }
-                    b"workbookPr" => {
+                    "workbookPr" => {
                         e.attributes().flatten().for_each(|a| {
-                            if a.key.as_ref() == b"date1904"
-                                && let Ok(val) = a.decode_and_unescape_value(&xml)
-                            {
+                            if a.key.as_ref() == "date1904" {
+                                let val = attr_value(&a);
                                 is_1904 = val == "1" || val == "true";
                             }
                         });
